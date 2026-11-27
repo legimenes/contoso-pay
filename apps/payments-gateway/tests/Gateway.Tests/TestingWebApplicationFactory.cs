@@ -2,43 +2,73 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using System.Net.Http.Json;
-using System.Text.Json;
+using Microsoft.Extensions.Hosting;
+using Testcontainers.MongoDb;
+using Testcontainers.PostgreSql;
 
 namespace Gateway.Tests;
 
 public sealed class TestingWebApplicationFactory
-    : WebApplicationFactory<Program>
+    : WebApplicationFactory<Program>, IAsyncLifetime
 {
-    private readonly TestTimeProvider _timeProvider = new(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+    private readonly MongoDbContainer _mongoDbContainer = new MongoDbBuilder("mongo:8")
+        .WithUsername("appuser")
+        .WithPassword("passAtword")
+        .Build();
 
-    public TestTimeProvider TimeProvider
+    private static readonly PostgreSqlContainer _postgreSqlContainer = new PostgreSqlBuilder("postgres:18-alpine")
+        .WithDatabase("contoso")
+        .WithUsername("postgres")
+        .WithPassword("pass@word1")
+        .Build();
+
+    protected override IHost CreateHost(IHostBuilder builder)
     {
-        get
+        builder.ConfigureHostConfiguration(configuration =>
         {
-            return _timeProvider;
-        }
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"ConnectionStrings:{ConnectionStrings.PostgresName}"] = _postgreSqlContainer.GetConnectionString(),
+                [$"ConnectionStrings:{ConnectionStrings.MongoDbName}"] = _mongoDbContainer.GetConnectionString().Replace("/?", "/Contoso?")
+            });
+        });
+
+        return base.CreateHost(builder);
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseEnvironment("Testing");
-        builder.ConfigureServices(services =>
+        builder.ConfigureAppConfiguration((_, configuration) =>
         {
-            services.AddSingleton<TimeProvider>(_timeProvider);
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Serilog:WriteTo:1:Name"] = "Debug"
+            });
         });
     }
 
-    public static string GetConnectionString(WebApplicationFactory<Program> factory)
+    public async ValueTask InitializeAsync()
     {
-        return factory.Services.GetRequiredService<IConfiguration>().GetConnectionString(ConnectionStrings.PostgresName)
-            ?? throw new InvalidOperationException($"Connection string '{ConnectionStrings.PostgresName}' is not configured.");
+        await _mongoDbContainer.StartAsync();
+        string mongoDbScriptsDirectory = Path.GetFullPath("../../../../../../scripts/mongodb", AppContext.BaseDirectory);
+        List<string> mongoDbScripts = [.. Directory.GetFiles(mongoDbScriptsDirectory).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)];
+        foreach (string script in mongoDbScripts)
+        {
+            await _mongoDbContainer.ExecScriptAsync(script);
+        }
+
+        await _postgreSqlContainer.StartAsync();
+        string postgreSqlDbScriptsDirectory = Path.GetFullPath("../../../../../../scripts/postgresql", AppContext.BaseDirectory);
+        List<string> postgreSqlDbScripts = [.. Directory.GetFiles(postgreSqlDbScriptsDirectory).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)];
+        foreach (string script in postgreSqlDbScripts)
+        {
+            await _mongoDbContainer.ExecScriptAsync(script);
+        }
     }
 
-    public static async Task<JsonDocument> ReadBodyAsync(HttpResponseMessage response)
+    public async new ValueTask DisposeAsync()
     {
-        return await response.Content.ReadFromJsonAsync<JsonDocument>(CancellationToken.None)
-            ?? throw new InvalidOperationException("Empty response body.");
+        await _postgreSqlContainer.StopAsync();
+        await _mongoDbContainer.DisposeAsync();
     }
 }
